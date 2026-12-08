@@ -6,9 +6,17 @@
 # =============================================================================
 name: Deploy
 
+# Deliberately NOT triggered by a push to main.
+#
+# Deploying needs DATABRICKS_HOST / CLIENT_ID / CLIENT_SECRET to exist as
+# repository secrets. Until they do, a push-triggered deploy fails on every
+# commit, and a workflow that is always red is a workflow nobody reads.
+#
+# So: staging deploys are triggered manually, production on a release tag.
+# Once the secrets are configured, add `push: branches: [main]` here to deploy
+# staging continuously.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -27,7 +35,7 @@ concurrency:
 jobs:
   deploy-staging:
     name: Deploy to staging
-    if: github.ref == 'refs/heads/main' || github.event.inputs.target == 'staging'
+    if: github.event.inputs.target == 'staging'
     runs-on: ubuntu-latest
     environment: staging
     steps:

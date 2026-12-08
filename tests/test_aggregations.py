@@ -33,7 +33,7 @@ from nyc_taxi.transforms.enrichment import (
 pytestmark = pytest.mark.spark
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def fact(raw_trips, dim_zone):
     """The full pipeline, end to end, producing a gold fact table.
 
@@ -44,7 +44,9 @@ def fact(raw_trips, dim_zone):
     clean, _ = split_quarantine(typed, silver_trip_expectations())
     enriched = classify_trip(decode_reference_codes(add_time_attributes(clean)))
     joined = join_zone_dimension(enriched, dim_zone)
-    return build_fact_trip(joined)
+    # Cached: this is the deepest plan in the suite (two non-equi broadcast
+    # joins), and every test in this module reads the same immutable result.
+    return build_fact_trip(joined).cache()
 
 
 class TestFactTrip:

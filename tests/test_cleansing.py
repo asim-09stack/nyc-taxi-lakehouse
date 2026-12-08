@@ -25,10 +25,15 @@ from nyc_taxi.transforms.cleansing import (
 pytestmark = pytest.mark.spark
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def typed(raw_trips):
-    """Raw fixture carried through the full cleansing chain."""
-    return derive_trip_metrics(add_trip_key(cast_raw_trips(raw_trips)))
+    """Raw fixture carried through the full cleansing chain.
+
+    Module-scoped and cached: every test here reads the same immutable result,
+    and re-planning the chain per test is what pushed the suite past the
+    driver heap.
+    """
+    return derive_trip_metrics(add_trip_key(cast_raw_trips(raw_trips))).cache()
 
 
 class TestCastRawTrips:

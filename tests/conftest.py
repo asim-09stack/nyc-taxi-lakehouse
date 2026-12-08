@@ -1,12 +1,35 @@
 """Shared pytest fixtures: a local SparkSession and realistic trip fixtures.
 
-The SparkSession is session-scoped because JVM startup costs several seconds
-and creating one per test would dominate the runtime.
+There is exactly **one** SparkSession for the whole run, and it is
+Delta-enabled.
+
+Both of those are deliberate, and both were learned the hard way:
+
+* One session, because a JVM can host only one SparkContext. A second fixture
+  calling ``getOrCreate()`` silently receives the *existing* session -- without
+  the config it asked for -- and then stops the shared one on teardown,
+  breaking every test that runs afterwards with "Cannot call methods on a
+  stopped SparkContext".
+* Delta-enabled for everything, because the extension has to be registered
+  before the JVM starts. It cannot be added to a running session, so the Delta
+  tests cannot opt in later.
+
+The driver heap is raised from Spark's 1GB default. The fixtures here are tiny,
+but the pipeline chains two non-equi broadcast joins and a self-join, so the
+*query plans* are large even when the data is not, and ~90 tests re-planning
+that chain exhausts 1GB.
+
+``spark.driver.memory`` cannot be set through the builder: the JVM needs its
+``-Xmx`` at launch, which is before any SparkConf is read. ``PYSPARK_SUBMIT_ARGS``
+is the only place it takes effect, and it must be set before the session is
+built.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import os
+import tempfile
 
 import pytest
 from pyspark.sql import SparkSession
@@ -14,23 +37,35 @@ from pyspark.sql import SparkSession
 
 @pytest.fixture(scope="session")
 def spark() -> SparkSession:
-    """A local SparkSession tuned for small fixtures.
+    """The single Delta-enabled local SparkSession for the test run."""
+    # Must precede session creation. configure_spark_with_delta_pip appends its
+    # --packages to this value rather than replacing it, so both survive.
+    os.environ["PYSPARK_SUBMIT_ARGS"] = "--driver-memory 3g pyspark-shell"
 
-    Deliberately not Delta-enabled: the transformation tests do not touch
-    storage, and loading the Delta extension adds JAR resolution to every run.
-    Tests that need Delta build their own session (see test_scd2.py).
-    """
-    session = (
+    from delta import configure_spark_with_delta_pip
+
+    warehouse = tempfile.mkdtemp(prefix="nyc_taxi_warehouse_")
+
+    builder = (
         SparkSession.builder.appName("nyc_taxi_tests")
         .master("local[2]")
+        .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+        .config(
+            "spark.sql.catalog.spark_catalog",
+            "org.apache.spark.sql.delta.catalog.DeltaCatalog",
+        )
+        .config("spark.sql.warehouse.dir", warehouse)
         # The default 200 shuffle partitions would spawn 200 empty tasks per
         # aggregation on a 10-row fixture.
         .config("spark.sql.shuffle.partitions", "2")
         .config("spark.default.parallelism", "2")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.ui.enabled", "false")
-        .getOrCreate()
+        # Keep a runaway collect() from taking the driver down with it.
+        .config("spark.driver.maxResultSize", "512m")
     )
+
+    session = configure_spark_with_delta_pip(builder).getOrCreate()
     session.sparkContext.setLogLevel("ERROR")
     yield session
     session.stop()
@@ -92,7 +127,7 @@ def raw_row(**overrides) -> tuple:
     return tuple(base[c] for c in RAW_COLUMNS)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def raw_trips(spark):
     """A small raw feed covering the main valid and invalid shapes."""
     rows = [
@@ -141,7 +176,7 @@ def raw_trips(spark):
     return spark.createDataFrame(rows, RAW_COLUMNS)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def dim_zone(spark):
     """An SCD2 zone dimension with one zone that was renamed mid-history.
 
@@ -199,7 +234,7 @@ def dim_zone(spark):
     return spark.createDataFrame(rows, schema)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def zone_source(spark):
     """Raw zone lookup rows, as the TLC CSV delivers them."""
     rows = [

@@ -15,10 +15,11 @@ from nyc_taxi.transforms.enrichment import (
 pytestmark = pytest.mark.spark
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def enriched(raw_trips):
+    """Module-scoped and cached -- see the note in test_cleansing."""
     typed = derive_trip_metrics(add_trip_key(cast_raw_trips(raw_trips)))
-    return classify_trip(decode_reference_codes(add_time_attributes(typed)))
+    return classify_trip(decode_reference_codes(add_time_attributes(typed))).cache()
 
 
 class TestTimeAttributes:

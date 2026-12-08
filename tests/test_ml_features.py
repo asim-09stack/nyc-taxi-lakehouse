@@ -35,12 +35,13 @@ from nyc_taxi.transforms.enrichment import (
 pytestmark = pytest.mark.spark
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def silver(raw_trips, dim_zone):
     typed = derive_trip_metrics(add_trip_key(cast_raw_trips(raw_trips)))
     clean, _ = split_quarantine(typed, silver_trip_expectations())
     enriched = classify_trip(decode_reference_codes(add_time_attributes(clean)))
-    return join_zone_dimension(enriched, dim_zone)
+    # Cached -- see the note in test_aggregations.
+    return join_zone_dimension(enriched, dim_zone).cache()
 
 
 class TestLeakageGuards:
