@@ -1,0 +1,41 @@
+# =============================================================================
+# Unity Catalog schemas managed as bundle resources.
+#
+# Declaring schemas in the bundle (rather than running CREATE SCHEMA by hand)
+# means a fresh workspace can be stood up from an empty state with one deploy,
+# and the medallion layout is version controlled alongside the code that fills
+# it.
+# =============================================================================
+resources:
+  schemas:
+    bronze:
+      catalog_name: ${var.catalog}
+      name: ${var.bronze_schema}
+      comment: "Raw append-only ingest. Immutable, schema-on-read, full audit trail."
+      properties:
+        layer: bronze
+        data_classification: internal
+
+    silver:
+      catalog_name: ${var.catalog}
+      name: ${var.silver_schema}
+      comment: "Cleansed, deduplicated, conformed entities. Validated against expectations."
+      properties:
+        layer: silver
+        data_classification: internal
+
+    gold:
+      catalog_name: ${var.catalog}
+      name: ${var.gold_schema}
+      comment: "Business-facing star schema, aggregates and ML feature tables."
+      properties:
+        layer: gold
+        data_classification: internal
+
+  volumes:
+    landing:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.bronze.name}
+      name: landing
+      volume_type: MANAGED
+      comment: "Auto Loader source directory for incoming NYC taxi trip files."

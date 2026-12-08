@@ -1,0 +1,10 @@
+# Local + CI test environment.
+# Versions mirror Databricks Runtime 15.4 LTS (Spark 3.5, Delta 3.2) so that
+# behaviour verified locally matches what runs on the cluster.
+pyspark==3.5.6
+delta-spark==3.2.1
+pytest==8.3.4
+pytest-cov==6.0.0
+ruff==0.8.4
+# Used by scripts/validate_bundle.py to check the Asset Bundle without credentials.
+pyyaml==6.0.2

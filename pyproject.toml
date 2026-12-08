@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nyc-taxi-lakehouse"
+version = "1.0.0"
+description = "End-to-end Databricks Lakehouse: Auto Loader ingest, Delta medallion pipeline, Unity Catalog governance, MLflow, and Asset Bundle CI/CD."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "asim-09stack" }]
+keywords = ["databricks", "delta-lake", "unity-catalog", "pyspark", "mlflow", "lakehouse"]
+
+# Runtime deps are provided by Databricks Runtime 15.4 LTS on the cluster.
+# They are declared here so the wheel is self-describing and testable locally.
+dependencies = []
+
+[project.scripts]
+# Entry points invoked by Workflow python_wheel_task definitions.
+check-landing = "nyc_taxi.cli:_main_check_landing"
+quality-gate = "nyc_taxi.cli:_main_quality_gate"
+build-features = "nyc_taxi.cli:_main_build_features"
+
+[project.optional-dependencies]
+dev = [
+  "pyspark==3.5.6",
+  "delta-spark==3.2.1",
+  "pytest==8.3.4",
+  "pytest-cov==6.0.0",
+  "ruff==0.8.4",
+  "pyyaml==6.0.2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers"
+markers = [
+  "spark: tests that require a local SparkSession (slow)",
+]
+filterwarnings = [
+  "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4"]
+# Databricks notebooks rely on injected globals (spark, dbutils, display).
+ignore = ["E402"]
+
+[tool.coverage.run]
+source = ["src/nyc_taxi"]
+branch = true

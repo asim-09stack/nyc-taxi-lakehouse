@@ -1,0 +1,127 @@
+# =============================================================================
+# Databricks Asset Bundle (DAB) -- root definition
+#
+# One declarative description of every workspace asset in this project: jobs,
+# Lakeflow Declarative Pipelines (DLT), schemas and ML models. The same bundle
+# deploys to dev / staging / prod with only variable values changing, which is
+# what makes the promotion path auditable instead of click-ops.
+#
+#   databricks bundle validate -t dev
+#   databricks bundle deploy   -t dev
+#   databricks bundle run      -t dev taxi_medallion_job
+# =============================================================================
+bundle:
+  name: nyc_taxi_lakehouse
+
+# Resource definitions are split by concern so each file stays reviewable.
+include:
+  - resources/*.yml
+
+# -----------------------------------------------------------------------------
+# Variables: every environment-specific value is declared once here and
+# referenced as ${var.name}. No hardcoded catalog names in notebook code.
+# -----------------------------------------------------------------------------
+variables:
+  catalog:
+    description: Unity Catalog catalog that owns all three medallion schemas.
+    default: taxi_dev
+
+  bronze_schema:
+    description: Landing zone for raw, immutable ingested data.
+    default: bronze
+
+  silver_schema:
+    description: Cleansed, conformed, deduplicated entities.
+    default: silver
+
+  gold_schema:
+    description: Business-facing star schema and aggregates.
+    default: gold
+
+  raw_landing_path:
+    description: UC Volume path that Auto Loader watches for new trip files.
+    default: /Volumes/taxi_dev/bronze/landing
+
+  notification_email:
+    description: Address that receives job failure alerts.
+    default: ""
+
+  node_type:
+    description: Worker node type for job clusters.
+    default: rd-fleet.xlarge
+
+  max_workers:
+    description: Upper bound for job cluster autoscaling.
+    default: 4
+
+  pipeline_serverless:
+    description: Run the DLT pipeline on serverless compute.
+    default: true
+
+  prod_service_principal:
+    description: Service principal application ID that owns production runs.
+    default: ""
+
+# -----------------------------------------------------------------------------
+# Artifacts: the src/ package is built into a wheel and installed on the job
+# clusters, so pipeline code is versioned and unit-tested rather than copy
+# pasted between notebooks.
+# -----------------------------------------------------------------------------
+artifacts:
+  nyc_taxi_wheel:
+    type: whl
+    path: .
+    build: python -m build --wheel
+
+# -----------------------------------------------------------------------------
+# Targets (environments)
+# -----------------------------------------------------------------------------
+targets:
+  # Personal sandbox. `mode: development` prefixes every resource with the
+  # deploying user's name, pauses schedules and marks jobs as dev, so two
+  # engineers never collide in the same workspace.
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: taxi_dev
+      raw_landing_path: /Volumes/taxi_dev/bronze/landing
+      max_workers: 2
+
+  staging:
+    mode: production
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net
+      root_path: /Workspace/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: taxi_staging
+      raw_landing_path: /Volumes/taxi_staging/bronze/landing
+      max_workers: 4
+    presets:
+      name_prefix: "[staging] "
+    permissions:
+      - group_name: data-engineers
+        level: CAN_MANAGE
+
+  # Production is owned by a service principal, never by a human user, so the
+  # pipeline keeps running when people change teams.
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net
+      root_path: /Workspace/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      catalog: taxi_prod
+      raw_landing_path: /Volumes/taxi_prod/bronze/landing
+      max_workers: 8
+      node_type: rd-fleet.2xlarge
+    run_as:
+      service_principal_name: ${var.prod_service_principal}
+    permissions:
+      - group_name: data-engineers
+        level: CAN_VIEW
+      - group_name: platform-admins
+        level: CAN_MANAGE

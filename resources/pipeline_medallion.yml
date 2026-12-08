@@ -1,0 +1,52 @@
+# =============================================================================
+# Lakeflow Declarative Pipeline (Delta Live Tables)
+#
+# The declarative pipeline owns bronze -> silver -> gold for the streaming
+# path. DLT resolves the DAG from the table references in the Python files, so
+# there is no hand-maintained task ordering, and every @dlt.expect becomes a
+# tracked data-quality metric in the pipeline event log.
+# =============================================================================
+resources:
+  pipelines:
+    taxi_medallion_pipeline:
+      name: nyc-taxi-medallion
+      catalog: ${var.catalog}
+      schema: ${var.silver_schema}
+      serverless: ${var.pipeline_serverless}
+      # Continuous=false means triggered: the pipeline processes all available
+      # data and shuts down. Cheaper than always-on for a batch-of-micro-batches
+      # workload with a 15 minute freshness SLA.
+      continuous: false
+      development: true
+      photon: true
+      channel: CURRENT
+
+      libraries:
+        - file:
+            path: ../pipelines/dlt/bronze_ingest.py
+        - file:
+            path: ../pipelines/dlt/silver_cleanse.py
+        - file:
+            path: ../pipelines/dlt/silver_dimensions.py
+        - file:
+            path: ../pipelines/dlt/gold_marts.py
+
+      configuration:
+        # Pipeline configuration is the DLT equivalent of job parameters; the
+        # Python files read these via spark.conf.get().
+        taxi.catalog: ${var.catalog}
+        taxi.bronze_schema: ${var.bronze_schema}
+        taxi.silver_schema: ${var.silver_schema}
+        taxi.gold_schema: ${var.gold_schema}
+        taxi.landing_path: ${var.raw_landing_path}
+        # Expectation thresholds live in config so tightening a rule is a
+        # config change, not a code change.
+        taxi.max_trip_distance_miles: "150"
+        taxi.max_fare_amount: "1000"
+
+      notifications:
+        - email_recipients:
+            - ${var.notification_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure

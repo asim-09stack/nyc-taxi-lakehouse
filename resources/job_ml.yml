@@ -1,0 +1,89 @@
+# =============================================================================
+# ML job: train, evaluate, register, score.
+#
+# Kept as its own job so the ML lifecycle has a separate cadence and a separate
+# failure domain from the hourly ETL. Triggered weekly by the medallion job's
+# condition branch, and runnable ad hoc for experimentation.
+# =============================================================================
+resources:
+  jobs:
+    taxi_ml_job:
+      name: nyc-taxi-trip-duration-model
+
+      tags:
+        project: nyc-taxi-lakehouse
+        cost_center: data-science
+        env: ${bundle.target}
+
+      email_notifications:
+        on_failure:
+          - ${var.notification_email}
+
+      job_clusters:
+        - job_cluster_key: ml_cluster
+          new_cluster:
+            # ML runtime ships MLflow, scikit-learn and friends preinstalled.
+            spark_version: 15.4.x-cpu-ml-scala2.12
+            node_type_id: ${var.node_type}
+            data_security_mode: SINGLE_USER
+            # Single node: training runs on a sampled pandas frame, so workers
+            # would sit idle and cost money. Distribution happens at inference.
+            num_workers: 0
+            spark_conf:
+              spark.master: "local[*]"
+              spark.databricks.cluster.profile: singleNode
+            custom_tags:
+              ResourceClass: SingleNode
+              project: nyc-taxi-lakehouse
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: gold_schema
+          default: ${var.gold_schema}
+
+      tasks:
+        # Build the point-in-time-correct feature table in Unity Catalog.
+        - task_key: build_features
+          job_cluster_key: ml_cluster
+          python_wheel_task:
+            package_name: nyc_taxi
+            entry_point: build-features
+            parameters:
+              - --catalog={{job.parameters.catalog}}
+              - --gold-schema={{job.parameters.gold_schema}}
+          libraries:
+            - whl: ../dist/*.whl
+
+        # Train with MLflow autologging; registers to UC only if the candidate
+        # beats the current production model on holdout RMSE.
+        - task_key: train_and_register
+          depends_on:
+            - task_key: build_features
+          job_cluster_key: ml_cluster
+          notebook_task:
+            notebook_path: ../notebooks/05_mlflow_train_register.py
+            base_parameters:
+              catalog: ${var.catalog}
+              gold_schema: ${var.gold_schema}
+              experiment_name: /Shared/nyc-taxi/trip-duration
+              model_name: ${var.catalog}.${var.gold_schema}.trip_duration_predictor
+
+        # Distributed batch scoring via mlflow.pyfunc.spark_udf.
+        - task_key: batch_score
+          depends_on:
+            - task_key: train_and_register
+          job_cluster_key: ml_cluster
+          notebook_task:
+            notebook_path: ../notebooks/06_batch_inference.py
+            base_parameters:
+              catalog: ${var.catalog}
+              gold_schema: ${var.gold_schema}
+              model_name: ${var.catalog}.${var.gold_schema}.trip_duration_predictor
+
+  registered_models:
+    trip_duration_predictor:
+      catalog_name: ${var.catalog}
+      schema_name: ${var.gold_schema}
+      name: trip_duration_predictor
+      comment: "Gradient-boosted regressor predicting trip duration in minutes."

@@ -1,0 +1,163 @@
+# =============================================================================
+# Orchestration job: the production Workflow
+#
+# Demonstrates the pieces that matter in a real Workflow rather than a single
+# notebook task: a shared job cluster, task-level dependency wiring, a
+# conditional branch, per-task retries, a wheel-packaged Python entry point,
+# cost-attribution tags and failure routing.
+# =============================================================================
+resources:
+  jobs:
+    taxi_medallion_job:
+      name: nyc-taxi-medallion-orchestration
+      max_concurrent_runs: 1
+
+      schedule:
+        # Hourly at :10, after the upstream TLC drop lands.
+        quartz_cron_expression: "0 10 * * * ?"
+        timezone_id: America/New_York
+        pause_status: UNPAUSED
+
+      # Tags flow into system.billing.usage, which is how this pipeline's cost
+      # is attributed back to a team in the FinOps dashboard.
+      tags:
+        project: nyc-taxi-lakehouse
+        cost_center: data-platform
+        owner: data-engineering
+        env: ${bundle.target}
+
+      email_notifications:
+        on_failure:
+          - ${var.notification_email}
+        no_alert_for_skipped_runs: true
+
+      # A run that normally takes ~20 min and is still going at 90 is stuck.
+      health:
+        rules:
+          - metric: RUN_DURATION_SECONDS
+            op: GREATER_THAN
+            value: 5400
+
+      job_clusters:
+        - job_cluster_key: etl_cluster
+          new_cluster:
+            spark_version: 15.4.x-scala2.12
+            node_type_id: ${var.node_type}
+            # SINGLE_USER is required for Unity Catalog ML workloads and gives
+            # the cluster the identity used for UC grant enforcement.
+            data_security_mode: SINGLE_USER
+            runtime_engine: PHOTON
+            autoscale:
+              min_workers: 1
+              max_workers: ${var.max_workers}
+            spark_conf:
+              # Adaptive query execution handles the heavy skew on popular
+              # pickup zones (JFK, Midtown) without manual repartitioning.
+              spark.sql.adaptive.enabled: "true"
+              spark.sql.adaptive.skewJoin.enabled: "true"
+              spark.databricks.delta.optimizeWrite.enabled: "true"
+              spark.databricks.delta.autoCompact.enabled: "true"
+            custom_tags:
+              project: nyc-taxi-lakehouse
+
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: run_date
+          # {{job.start_time.iso_date}} is a Workflow-injected value, so the
+          # job is idempotent and backfillable by overriding one parameter.
+          default: "{{job.start_time.iso_date}}"
+
+      tasks:
+        # ---------------------------------------------------------------------
+        # 1. Verify the landing zone actually received files before spending
+        #    compute on a pipeline that would process nothing.
+        # ---------------------------------------------------------------------
+        - task_key: check_landing_zone
+          job_cluster_key: etl_cluster
+          python_wheel_task:
+            package_name: nyc_taxi
+            entry_point: check-landing
+            parameters:
+              - --landing-path=${var.raw_landing_path}
+          libraries:
+            - whl: ../dist/*.whl
+
+        # ---------------------------------------------------------------------
+        # 2. The declarative pipeline does bronze -> silver -> gold.
+        # ---------------------------------------------------------------------
+        - task_key: run_medallion_pipeline
+          depends_on:
+            - task_key: check_landing_zone
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.taxi_medallion_pipeline.id}
+            full_refresh: false
+
+        # ---------------------------------------------------------------------
+        # 3. Reference-data dimension maintained with an explicit SCD2 MERGE,
+        #    kept outside DLT to show the hand-written Delta upsert path.
+        # ---------------------------------------------------------------------
+        - task_key: load_zone_dimension
+          depends_on:
+            - task_key: check_landing_zone
+          job_cluster_key: etl_cluster
+          notebook_task:
+            notebook_path: ../notebooks/02_silver_scd2_merge.py
+            base_parameters:
+              catalog: ${var.catalog}
+              silver_schema: ${var.silver_schema}
+
+        # ---------------------------------------------------------------------
+        # 4. Post-load quality gate. Fails the run loudly rather than letting
+        #    a bad load reach the BI layer.
+        # ---------------------------------------------------------------------
+        - task_key: data_quality_gate
+          depends_on:
+            - task_key: run_medallion_pipeline
+            - task_key: load_zone_dimension
+          job_cluster_key: etl_cluster
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          python_wheel_task:
+            package_name: nyc_taxi
+            entry_point: quality-gate
+            parameters:
+              - --catalog=${var.catalog}
+              - --gold-schema=${var.gold_schema}
+              - --run-date={{job.parameters.run_date}}
+          libraries:
+            - whl: ../dist/*.whl
+
+        # ---------------------------------------------------------------------
+        # 5. Table maintenance: OPTIMIZE / ZORDER / VACUUM. Separated so that a
+        #    maintenance failure never blocks fresh data from being published.
+        # ---------------------------------------------------------------------
+        - task_key: table_maintenance
+          depends_on:
+            - task_key: data_quality_gate
+          job_cluster_key: etl_cluster
+          notebook_task:
+            notebook_path: ../notebooks/04_delta_maintenance.py
+            base_parameters:
+              catalog: ${var.catalog}
+          disable_auto_optimization: false
+
+        # ---------------------------------------------------------------------
+        # 6. Only refresh the model when the quality gate passed, and only on
+        #    Sundays. Condition tasks keep the branch in the Workflow graph
+        #    instead of hiding it in notebook if-statements.
+        # ---------------------------------------------------------------------
+        - task_key: is_weekly_retrain
+          depends_on:
+            - task_key: data_quality_gate
+          condition_task:
+            left: "{{job.start_time.iso_weekday}}"
+            op: EQUAL_TO
+            right: "7"
+
+        - task_key: trigger_model_training
+          depends_on:
+            - task_key: is_weekly_retrain
+              outcome: "true"
+          run_job_task:
+            job_id: ${resources.jobs.taxi_ml_job.id}

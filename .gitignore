@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.python-version
+
+# Testing / coverage
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Spark / Delta local artifacts
+spark-warehouse/
+metastore_db/
+derby.log
+_checkpoints/
+tmp/
+local_data/
+
+# Databricks
+.databricks/
+.databricks-login.json
+
+# MLflow local runs
+mlruns/
+mlartifacts/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

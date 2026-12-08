@@ -1,0 +1,151 @@
+# =============================================================================
+# CI: lint, unit tests on a real Spark session, and bundle validation.
+#
+# The tests run against local PySpark pinned to the same Spark/Delta versions
+# as Databricks Runtime 15.4 LTS. That pinning is the point: a test suite on a
+# different Spark version can pass while the pipeline fails on the cluster.
+# =============================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install ruff
+        run: pip install ruff==0.8.4
+
+      - name: Lint
+        run: ruff check src tests scripts
+
+      - name: Check formatting
+        run: ruff format --check src tests scripts
+
+  test:
+    name: Unit tests (PySpark ${{ matrix.pyspark }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Mirrors DBR 15.4 LTS: Spark 3.5, Delta 3.2.
+          - python: "3.11"
+            pyspark: "3.5.6"
+            delta: "3.2.1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+
+      # Spark needs a JVM. Java 17 is what DBR 15.4 runs on; Spark 3.5 does not
+      # fully support Java 21, so pinning here avoids obscure reflection errors.
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pyspark==${{ matrix.pyspark }}" "delta-spark==${{ matrix.delta }}"
+          pip install pytest==8.3.4 pytest-cov==6.0.0
+          pip install -e .
+
+      - name: Run tests
+        env:
+          # Spark's Arrow optimisations probe for JVM internals that are closed
+          # by default on Java 17; these opens are what Databricks sets too.
+          JAVA_TOOL_OPTIONS: >-
+            --add-opens=java.base/java.lang=ALL-UNNAMED
+            --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+            --add-opens=java.base/java.io=ALL-UNNAMED
+            --add-opens=java.base/java.nio=ALL-UNNAMED
+            --add-opens=java.base/java.util=ALL-UNNAMED
+            --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
+          SPARK_LOCAL_IP: 127.0.0.1
+        run: |
+          pytest -v --cov --cov-report=term-missing --cov-report=xml
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.pyspark }}
+          path: coverage.xml
+          if-no-files-found: ignore
+
+  validate-bundle:
+    name: Validate Asset Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      # `databricks bundle validate` is authoritative but needs to reach a
+      # workspace -- the dev target interpolates
+      # ${{ '${workspace.current_user.userName}' }}, so it cannot run on a PR
+      # from a fork. Full validation runs in the deploy workflow, where
+      # credentials exist. This covers the cheap-to-catch, expensive-to-discover
+      # failures: undeclared variables, dangling resource references, missing
+      # notebook paths, and wheel entry points no job declares.
+      - name: Validate bundle structure
+        run: python scripts/validate_bundle.py
+
+  build-wheel:
+    name: Build wheel
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build
+        run: |
+          pip install build
+          python -m build --wheel
+
+      - name: Verify the entry points the Workflow tasks call
+        # A missing entry point only surfaces when a job task fails on the
+        # cluster, which is an expensive place to discover a typo.
+        run: |
+          pip install dist/*.whl
+          for ep in check-landing quality-gate build-features; do
+            command -v "$ep" >/dev/null && echo "ok: $ep" || { echo "MISSING: $ep"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
