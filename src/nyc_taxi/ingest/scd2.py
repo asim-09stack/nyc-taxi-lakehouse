@@ -63,15 +63,21 @@ def initialise_dimension(
 ) -> None:
     """Create the dimension table with its first version of every row.
 
-    Uses ``CREATE OR REPLACE TABLE ... AS SELECT`` rather than
-    ``DataFrameWriter.mode("overwrite").saveAsTable()``. The writer path looks
-    equivalent but is not: for a managed Delta table that does not exist yet,
-    Spark resolves the overwrite to an ``OverwriteByExpression(true)``, which
-    the Delta V2 table rejects with "does not support truncate in batch mode".
+    Explicit ``DROP`` then ``CREATE TABLE ... AS SELECT``, rather than
+    ``DataFrameWriter.mode("overwrite").saveAsTable()`` or
+    ``CREATE OR REPLACE TABLE``.
 
-    CTAS also has two properties the writer lacks here -- it is atomic, and it
-    can set table properties at creation time instead of needing a follow-up
-    ``ALTER TABLE``.
+    Both of those shorter forms are rewritten by Spark into an
+    ``OverwriteByExpression(true)`` against the session catalog, which the
+    Delta V2 table rejects: *"does not support truncate in batch mode"*. The
+    rewrite happens whether or not the table already exists, so neither form is
+    usable here.
+
+    The cost is that the drop and the create are two transactions instead of
+    one. That is acceptable for this function, which only runs on first load --
+    every subsequent run goes through :func:`merge_scd2`, which is atomic. A
+    failure between the two statements leaves no table, and re-running
+    reinitialises cleanly.
     """
     initial = (
         add_scd2_hash(source, tracked_columns)
@@ -81,17 +87,18 @@ def initialise_dimension(
         .withColumn("scd_version", F.lit(1))
     )
 
+    # Change Data Feed is enabled at creation: it is cheap on a dimension
+    # and makes "what changed last night?" a query rather than an
+    # investigation.
     view = "_scd2_init_" + target_table.replace(".", "_").replace("-", "_")
     initial.createOrReplaceTempView(view)
     try:
+        spark.sql(f"DROP TABLE IF EXISTS {target_table}")
         spark.sql(f"""
-            CREATE OR REPLACE TABLE {target_table}
+            CREATE TABLE {target_table}
             USING DELTA
             COMMENT 'SCD Type 2 dimension maintained by nyc_taxi.ingest.scd2.'
             TBLPROPERTIES (
-              -- Change Data Feed on a dimension is cheap and makes "what
-              -- changed in this dimension last night?" a query rather than an
-              -- investigation.
               'delta.enableChangeDataFeed' = 'true'
             )
             AS SELECT * FROM {view}
